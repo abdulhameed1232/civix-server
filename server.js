@@ -4,6 +4,7 @@ const Parser = require('rss-parser');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 
 // Free video keys for Reels (set them on Render, never here).
 // Pixabay is used first; Pexels is used too if you ever get a key.
@@ -49,7 +50,8 @@ app.use((req, res, next) => {
   next();
 });
 app.use(cors());
-app.use(express.json({ limit: '10kb' }));
+const jsonSmall = express.json({ limit: '10kb' });
+app.use((req, res, next) => (req.path === '/api/ai/doc' ? next() : jsonSmall(req, res, next)));
 
 const parser = new Parser({
   timeout: 15000,
@@ -2469,13 +2471,13 @@ app.get('/download', async (req, res) => {
   } catch { }
   const safe = s => String(s).replace(/[<>"']/g, '');
   res.set('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Download CIVIX</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:linear-gradient(165deg,#3B1766,#120A1C 40%,#07060B);color:#fff;min-height:100vh;display:flex;align-items:center;justify-content:center}
+<style>body{margin:0;font-family:system-ui,sans-serif;background:#000;color:#fff;min-height:100vh;display:flex;align-items:center;justify-content:center}
 .c{max-width:420px;padding:28px;text-align:center}.logo{font-weight:900;letter-spacing:10px;font-size:34px}.logo b{color:#FF2D78}
-a.btn{display:block;margin:26px 0 18px;padding:18px;border-radius:20px;color:#fff;text-decoration:none;font-weight:900;font-size:20px;background:linear-gradient(90deg,#FF8A00,#FF2D78,#7B2FF7)}
-ol{text-align:left;color:#ddd;line-height:1.7;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:16px 16px 16px 34px}.m{color:#9a95ab;font-size:13px}</style></head>
+a.btn{display:block;margin:26px 0 18px;padding:18px;border-radius:16px;color:#fff;text-decoration:none;font-weight:900;font-size:20px;background:#FF2D78}
+ol{text-align:left;color:#ddd;line-height:1.7;background:#0e0e10;border:1px solid #1f1f23;border-radius:16px;padding:16px 16px 16px 34px}.m{color:#8e8e93;font-size:13px}</style></head>
 <body><div class="c"><div class="logo">CIVIX<b>.</b></div><p class="m">Your people, your interests, your world.</p>
-${url ? `<a class="btn" href="${safe(url)}">⬇ Download CIVIX${version ? ' ' + safe(version) : ''}</a>
-<ol><li>Tap the button above. The app file downloads.</li><li>Open the downloaded file (tap the notification, or Files → Downloads).</li><li>If the phone asks, allow <b>"Install unknown apps"</b> for Chrome / Files.</li><li>Tap <b>Install</b>, then <b>Open</b>.</li><li>Inside CIVIX, new features arrive by themselves – no need to download again.</li></ol>
+${url ? `<a class="btn" href="${safe(url)}">⬇ Download Update${version ? ' (' + safe(version) + ')' : ''}</a>
+<ol><li>Tap <b>Download Update</b> above. Chrome starts downloading the CIVIX update file.</li><li>Look at the top-right corner of Chrome, tap the <b>three dots (⋮)</b> and tap <b>Downloads</b>.</li><li>Tap the downloaded <b>CIVIX</b> file once it finishes downloading.</li><li>If your phone asks, allow <b>"Install unknown apps"</b> for Chrome, then tap <b>Update / Install</b> and <b>Open</b>.</li><li>Inside CIVIX, smaller updates arrive automatically — your account, chats and posts always stay safe.</li></ol>
 <p class="m">Android phones only. CIVIX is free, has no ads and never asks for money.</p>` : `<p>The download link is not set yet.</p>`}
 </div></body></html>`);
 });
@@ -2656,7 +2658,7 @@ async function discoverNasa() {
   });
   return (Array.isArray(data) ? data : []).filter(x => x.media_type === 'image' && (x.url || x.hdurl)).map(x => ({ id: `nasa-${x.date}-${(x.title || '').length}`, imageUrl: x.url || x.hdurl, w: 4, h: 3, title: x.title, credit: x.copyright ? String(x.copyright).replace(/\s+/g, ' ').trim() : 'NASA', source: 'NASA', link: `https://apod.nasa.gov/apod/ap${String(x.date || '').slice(2).replace(/-/g, '')}.html`, topic: 'Science' }));
 }
-app.get('/api/discover', async (req, res) => {
+app.get('/api/photo-feed', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   try {
     const asked = String(req.query.topics || '').split(',').map(x => x.trim()).filter(Boolean).slice(0, 6);
@@ -2823,6 +2825,131 @@ app.get('/api/ask', async (req, res) => {
     res.json(out);
   } catch {
     res.json({ q, error: 'Search is not available right now' });
+  }
+});
+
+// ---------- Ask CIVIX AI about uploaded slides / PDF / DOCX / script ----------
+function extractOfficeText(buf, kind) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65560); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) return '';
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOff = buf.readUInt32LE(eocd + 16);
+  const items = [];
+  let pos = cdOff;
+  const rx = kind === 'docx' ? /^word\/document\.xml$/i : /^ppt\/(slides\/slide\d+|notesSlides\/notesSlide\d+)\.xml$/i;
+  while (pos < cdOff + cdSize && pos + 46 <= buf.length) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nLen = buf.readUInt16LE(pos + 28);
+    const xLen = buf.readUInt16LE(pos + 30);
+    const cLen = buf.readUInt16LE(pos + 32);
+    const localOff = buf.readUInt32LE(pos + 42);
+    const name = buf.toString('utf8', pos + 46, pos + 46 + nLen);
+    pos += 46 + nLen + xLen + cLen;
+    if (!rx.test(name) || localOff + 30 > buf.length || buf.readUInt32LE(localOff) !== 0x04034b50) continue;
+    const ln = buf.readUInt16LE(localOff + 26);
+    const lx = buf.readUInt16LE(localOff + 28);
+    const start = localOff + 30 + ln + lx;
+    const raw = buf.subarray(start, start + compSize);
+    let xml = '';
+    try {
+      const out = method === 0 ? raw : method === 8 ? zlib.inflateRawSync(raw) : null;
+      if (out) xml = out.toString('utf8');
+    } catch { }
+    const txt = xml.replace(/<\/(a:p|w:p|p|tr)>/gi, '\n').replace(/<[^>]+>/g, ' ').replace(/\s+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').trim();
+    if (txt) {
+      const num = Number((name.match(/(\d+)\.xml$/i) || [])[1] || 0);
+      items.push({ ord: (name.includes('notes') ? 10000 : 0) + num, name, txt });
+    }
+  }
+  items.sort((a, b) => a.ord - b.ord);
+  return items.map(it => `[${path.basename(it.name, '.xml')}]\n${it.txt}`).join('\n\n').slice(0, 60000);
+}
+
+app.post('/api/ai/doc', express.json({ limit: '12mb' }), async (req, res) => {
+  if (hubTooMany(req)) return res.status(429).json({ error: 'Too many requests. Please wait a minute.' });
+  const auth = String(req.headers.authorization || '');
+  if (!/^Bearer \S+$/.test(auth)) return res.status(401).json({ error: 'Please sign in first.' });
+  try {
+    const u = await fetch(`${SUPABASE_URL}/auth/v1/user`, { headers: { apikey: SUPABASE_KEY, Authorization: auth } });
+    if (!u.ok) return res.status(401).json({ error: 'Please sign in again.' });
+    const key = process.env.ANTHROPIC_API_KEY;
+    if (!key) return res.status(503).json({ error: 'Ask AI is not switched on on the server yet.' });
+
+    const { mode = 'ask', question = '', attempt = '', text = '', file, images, history = [] } = req.body || {};
+    const parts = [];
+    if (typeof text === 'string' && text.trim()) {
+      parts.push({ type: 'text', text: `User material:\n${text.trim().slice(0, 60000)}` });
+    }
+    if (file && file.b64 && typeof file.b64 === 'string') {
+      if (file.kind === 'pdf') {
+        parts.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: file.b64 } });
+      } else if (file.kind === 'pptx' || file.kind === 'docx') {
+        const extracted = extractOfficeText(Buffer.from(file.b64, 'base64'), file.kind);
+        if (extracted) parts.push({ type: 'text', text: `Extracted ${file.kind.toUpperCase()} content:\n${extracted}` });
+      }
+    }
+    if (Array.isArray(images)) {
+      images.slice(0, 4).forEach(img => {
+        if (!img || typeof img.b64 !== 'string') return;
+        let mime = String(img.mime || 'image/jpeg').toLowerCase();
+        if (mime === 'image/jpg') mime = 'image/jpeg';
+        if (!['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(mime)) mime = 'image/jpeg';
+        parts.push({ type: 'image', source: { type: 'base64', media_type: mime, data: img.b64 } });
+      });
+    }
+    if (!parts.length) return res.status(400).json({ error: 'No readable material provided.' });
+
+    const histLines = Array.isArray(history)
+      ? history.slice(-6).map(h => `${h.role === 'me' ? 'User' : 'Assistant'}: ${String(h.text || '').slice(0, 500)}`).join('\n')
+      : '';
+    const taskPrompt =
+      mode === 'summary'
+        ? 'Summarize this material clearly with short bullet points and the most important takeaways.'
+        : mode === 'examiner'
+          ? 'Act as a sharp but friendly presenter/examiner. Ask 3 to 5 thoughtful questions based only on this material so the user can practise.'
+          : mode === 'check'
+            ? `Evaluate this user explanation against the material. Point out what was clear, any missing details or inaccuracies, and suggest one stronger sentence.\n\nUser explanation:\n${String(attempt || '').slice(0, 3000)}`
+            : `Answer the user's question clearly in simple English using the material.${histLines ? `\n\nRecent conversation:\n${histLines}` : ''}\n\nQuestion: ${String(question || '').slice(0, 1500)}`;
+    parts.push({ type: 'text', text: taskPrompt });
+
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5',
+        max_tokens: 700,
+        messages: [{ role: 'user', content: parts }],
+      }),
+    });
+    if (!r.ok) return res.status(502).json({ error: 'The AI could not read that right now. Try again.' });
+    const j = await r.json();
+    const answer = (j.content || []).map(c => c.text || '').join('').trim();
+    if (!answer) return res.status(502).json({ error: 'No answer returned.' });
+    res.json({ answer });
+  } catch (e) {
+    console.error('ai/doc error:', e);
+    res.status(500).json({ error: 'Could not process the material right now.' });
+  }
+});
+
+// ---------- Anonymous password-leak range proxy (k-anonymity: only first 5 SHA-1 chars sent) ----------
+app.get('/api/pwned/:prefix', async (req, res) => {
+  const prefix = String(req.params.prefix || '').toUpperCase().replace(/[^A-F0-9]/g, '');
+  if (prefix.length !== 5) return res.status(400).send('');
+  try {
+    const r = await fetch(`https://api.pwnedpasswords.com/range/${prefix}`, {
+      headers: { 'User-Agent': 'CIVIX-Security-Check', 'Add-Padding': 'true' },
+    });
+    if (!r.ok) return res.status(502).send('');
+    const txt = await r.text();
+    res.type('text/plain').send(txt);
+  } catch {
+    res.status(502).send('');
   }
 });
 
